@@ -1,0 +1,19 @@
+"""Shared desktop feed and UI contracts. Record field names match portable archive v1."""
+from typing import Protocol
+
+
+class MarketFeed(Protocol):
+    def calendar(self) -> list[str]: ...
+    def cumulative(self) -> list[dict]: ...
+    def strength(self, symbol: str) -> list[dict]: ...
+    def turnover(self, day: str) -> dict: ...
+    def financing(self, end_day: str) -> list[dict]: ...
+    def closes(self, symbol: str, end_day: str) -> list[dict]: ...
+
+
+# Every record includes day, source and fetchedAt (ISO8601 with timezone).
+# minutes: minute, symbol (sh000001/sz399001/total/800005/830000/880003/883421), kind(amount/percent), value
+# turnovers: shYuan, szYuan; financing: balanceYi; closes: symbol, close
+# Archive: version=1, exportedAt, sessions, minutes, turnovers, financing, closes, marks
+# View: dates, selected_date, trade_date, as_of, phase, updated_at,
+# issues, status, busy, has_data and energy (daily report panel data).

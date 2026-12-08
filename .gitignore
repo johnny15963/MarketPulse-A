@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+/.venv-windows/
+/.env
+/.env.*
+/data/
+/validation/
+/windows_app/build/
+/windows_app/dist/
+/windows_app/validation/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.log
