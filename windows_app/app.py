@@ -61,6 +61,10 @@ class Controller(QObject):
         self.selected, self.jobs = None, {}
         self.index_overlays = set(DEFAULT_INDEX_OVERLAYS)
         self.last_live_minute, self.notice = None, ''
+        window.watchlist_page.bind(store, offline)
+        self.analysis = window.analysis_page
+        self.analysis.bind(store, offline)
+        window.pages.currentChanged.connect(self.page_changed)
         window.refreshRequested.connect(self.refresh)
         window.daySelected.connect(self.select_day)
         window.indexToggled.connect(self.toggle_index)
@@ -77,12 +81,19 @@ class Controller(QObject):
             self.minute_timer.start(milliseconds_to_next_minute(now()))
         self.render()
 
+    def page_changed(self):
+        visible = self.window.pages.currentWidget() is self.analysis
+        if visible:
+            self.analysis.enter()
+        self.analysis.set_active(visible and self.active)
+
     def activity(self, state=None):
         active = (not self.closing and not self.system_locked and not self.offline and self.window.isVisible()
                   and not self.window.isMinimized() and self.application.applicationState() == Qt.ApplicationState.ApplicationActive)
         if active == self.active:
             return
         self.active = active
+        self.analysis.set_active(active and self.window.pages.currentWidget() is self.analysis)
         if active and self.selected is None:
             self.refresh()
         else:
@@ -184,9 +195,11 @@ class Controller(QObject):
         self.minute_timer.start(milliseconds_to_next_minute(moment))
         if self.active and self.selected is None and live_due(moment, self.last_live_minute):
             self.start_job('live')
+        self.analysis.on_minute(moment)
 
     def render(self):
         local = self.store.view(self.selected, minutes_only=True)
+        self.analysis.set_market_day(local['sessions'][-1] if local['sessions'] else '')
         if self.selected not in local['sessions']:
             self.selected = None
         view = make_view(local, self.selected, index_overlays=self.index_overlays)
@@ -216,10 +229,11 @@ class Controller(QObject):
         self.closing = True
         self.timer.stop()
         self.minute_timer.stop()
+        self.analysis.shutdown()
         self.stop_jobs()
 
 
-def run_app(store, offline=False, diagnostics=None, check_worker=False):
+def run_app(store, offline=False, diagnostics=None, check_worker=False, check_sector=False):
     application = QApplication(sys.argv[:1])
     application.setApplicationName('MarketPulse')
     application.setOrganizationName('MarketPulse')
@@ -243,6 +257,62 @@ def run_app(store, offline=False, diagnostics=None, check_worker=False):
     QTimer.singleShot(0, controller.activity)
     if diagnostics:
         diagnostics.mkdir(parents=True, exist_ok=True)
+        def capture_sector(result):
+            page = window.analysis_page
+            if page.jobs and time.monotonic() - started_at < 120:
+                QTimer.singleShot(100, lambda: capture_sector(result))
+                return
+            try:
+                if page.jobs or not page.isVisible() or len(page.stocks) != len(page.chart.traces):
+                    raise RuntimeError('板块分时未显示当前板块的所有股票')
+                counts = [len(trace.prices) for trace in page.chart.traces]
+                result['analysis'] = {'groups': page.sector_combo.count(), 'date': page.day,
+                                      'point_counts': counts, 'errors': len(page.errors)}
+                window.grab().save(str(diagnostics / 'analysis.png'))
+                dots = sorted((page.legend.cellWidget(i, 0) for i in range(len(counts))),
+                              key=lambda box: box.trace_index)
+                visible = tuple(i for i, count in enumerate(counts) if count)
+                if not all(dot.isChecked() for dot in dots) or page.chart.visible_rows != visible:
+                    raise RuntimeError('个股分时线未默认全部选中')
+                if visible:
+                    dot = dots[visible[0]]
+                    dot.click()
+                    if page.chart.visible_rows != visible[1:]:
+                        raise RuntimeError('个股分时线未单独隐藏')
+                    window.grab().save(str(diagnostics / 'analysis-hidden.png'))
+                    for mode in ('ascending', 'watchlist', 'descending'):
+                        page.legend.horizontalHeader().sectionClicked.emit(4)
+                        if dot.isChecked() or page.chart.visible_rows != visible[1:]:
+                            raise RuntimeError('切换排序改变了当前选中的股票')
+                        if mode == 'watchlist':
+                            codes = [page.legend.item(i, 1).text() for i in range(len(counts))]
+                            if codes != [stock['code'] for stock in page.stocks]:
+                                raise RuntimeError('列表与自选股顺序不一致')
+                        window.grab().save(str(diagnostics / f'analysis-{mode}.png'))
+                    dot.click()
+                    if page.chart.visible_rows != visible:
+                        raise RuntimeError('个股分时线未恢复')
+                    page.deselect_all_button.click()
+                    if page.chart.visible_rows or any(dot.isChecked() for dot in dots):
+                        raise RuntimeError('板块全不选失败')
+                    for row in visible[:2]:
+                        dots[row].click()
+                    if page.chart.visible_rows != visible[:2]:
+                        raise RuntimeError('全不选后单独选择个股失败')
+                    window.grab().save(str(diagnostics / 'analysis-selected.png'))
+                    page.select_all_button.click()
+                    if page.chart.visible_rows != visible or not all(dot.isChecked() for dot in dots):
+                        raise RuntimeError('板块全选失败')
+                window.tabs.setCurrentIndex(0)
+                (diagnostics / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+                if check_sector and (not counts or not all(counts) or page.errors):
+                    raise RuntimeError('板块分时联网自检未完整取得分时')
+            except Exception:
+                logging.exception('板块分时自检失败')
+                application.exit(1)
+                return
+            application.quit()
+
         def capture(payload):
             try:
                 from py_mini_racer import MiniRacer
@@ -259,18 +329,30 @@ def run_app(store, offline=False, diagnostics=None, check_worker=False):
                 result.update(window_size=[window.width(), window.height()], chart_zoom=window.energy_view.zoomFactor())
                 result['index_overlays'] = [key for key, toggle in window.index_toggles.items() if toggle.isChecked()]
                 result['date_options'] = [window.date_combo.itemText(i) for i in range(window.date_combo.count())]
-                result['buttons'] = [button.text() for button in window.findChildren(QPushButton)]
+                result['buttons'] = [button.text() for button in window.energy_page.findChildren(QPushButton)]
+                result['tabs'] = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+                result['default_tab'] = window.tabs.currentIndex()
+                window.tabs.setCurrentIndex(1)
+                page = window.watchlist_page
+                if not page.isVisible() or page.groups != store.watchlist():
+                    raise RuntimeError('板块自选页面没有正确读取本地自选股')
+                result['watchlist'] = {'sectors': len(page.groups) - 1,
+                                       'stocks': sum(len(g['stocks']) for g in page.groups)}
+                window.grab().save(str(diagnostics / 'watchlist.png'))
                 if check_worker:
                     with store.connect(True) as db:
                         result['worker_minute_rows'] = db.execute('SELECT COUNT(*) FROM minutes').fetchone()[0]
                     if not result['worker_minute_rows']:
                         raise RuntimeError('Qt子进程未入库任何分时数据')
-                (diagnostics / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+                window.tabs.setCurrentIndex(2)
+                if check_sector:
+                    window.analysis_page.offline = False
+                    window.analysis_page.set_active(True)
+                QTimer.singleShot(100, lambda: capture_sector(result))
             except Exception:
                 logging.exception('自检失败')
                 application.exit(1)
                 return
-            application.quit()
         controller.timer.stop()
         if check_worker:
             def launch_check():

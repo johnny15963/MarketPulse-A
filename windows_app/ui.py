@@ -1,18 +1,22 @@
-"""Windows controls around the daily report's market energy panel."""
+"""Windows navigation and controls around the daily report's market energy panel."""
 import json
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow,
+                               QPushButton, QStackedWidget, QTabBar, QVBoxLayout, QWidget)
 
 from market_energy_panel import render_energy_document, render_energy_panel
 
 from .view import INDEX_OVERLAYS
+from .sector_analysis import SectorAnalysisPage
+from .watchlist_ui import WatchlistPage
 
 
 STYLE = '''
 QMainWindow, QWidget#canvas { background:#091322; color:#e4edf8; }
+QWidget#navigation { background:#0c192a; border-right:1px solid #22344a; }
 QWidget { color:#e4edf8; font-family:"Microsoft YaHei UI","Segoe UI"; font-size:11px; }
 QLabel { background:transparent; }
 QLabel#muted { color:#91a5bf; }
@@ -29,6 +33,63 @@ QCheckBox::indicator { width:8px; height:8px; border-radius:5px; border:1px soli
 QCheckBox[overlay="ths_all_a"]::indicator:checked { background:#e879f9; border-color:#e879f9; }
 QCheckBox[overlay="average_price"]::indicator:checked { background:#35d0ba; border-color:#35d0ba; }
 '''
+
+
+class SideTabs(QTabBar):
+    """Keep horizontal labels and native tab keyboard navigation on the left."""
+
+    def __init__(self):
+        super().__init__()
+        self.setShape(QTabBar.Shape.RoundedWest)
+        self.setExpanding(False)
+        self.setDrawBase(False)
+        self.setUsesScrollButtons(False)
+        self.setMouseTracking(True)
+        self.setAccessibleName('页面切换')
+        self.addTab('市场量能')
+        self.addTab('板块自选')
+        self.addTab('板块分时')
+
+    def tabSizeHint(self, index):
+        return QSize(66, 64)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for i in range(self.count()):
+            rect = self.tabRect(i)
+            active = i == self.currentIndex()
+            painter.save()
+            painter.translate(rect.topLeft())
+            painter.setPen(Qt.PenStyle.NoPen)
+            if active or rect.contains(self.mapFromGlobal(self.cursor().pos())):
+                painter.setBrush(QColor('#183655' if active else '#12263e'))
+                painter.drawRoundedRect(5, 3, 56, 58, 7, 7)
+            if active:
+                painter.setBrush(QColor('#58a9ff'))
+                painter.drawRoundedRect(0, 18, 3, 28, 1.5, 1.5)
+            color = QColor('#80c1ff' if active else '#9daec6')
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(color, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            if i == 0:
+                painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in (
+                    (23, 25), (27, 25), (31, 17), (35, 30), (39, 22), (43, 22))]))
+            elif i == 1:
+                for x in (25, 35):
+                    for y in (15, 25):
+                        painter.drawRoundedRect(QRectF(x, y, 6.5, 6.5), 1.4, 1.4)
+            else:
+                painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in (
+                    (24, 24), (30, 18), (36, 21), (42, 15))]))
+                painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in (
+                    (24, 29), (30, 26), (36, 30), (42, 23))]))
+            if self.hasFocus() and active:
+                painter.setPen(QPen(color, 1, Qt.PenStyle.DotLine))
+                painter.drawRoundedRect(6, 4, 54, 56, 6, 6)
+            painter.setPen(QColor('#eff7ff') if active else color)
+            painter.drawText(0, 34, rect.width(), 21, Qt.AlignmentFlag.AlignCenter, self.tabText(i))
+            painter.restore()
+        painter.end()
 
 
 class MainWindow(QMainWindow):
@@ -51,7 +112,31 @@ class MainWindow(QMainWindow):
         canvas = QWidget()
         canvas.setObjectName('canvas')
         self.setCentralWidget(canvas)
-        layout = QVBoxLayout(canvas)
+        outer = QHBoxLayout(canvas)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        rail = QWidget()
+        rail.setObjectName('navigation')
+        navigation = QVBoxLayout(rail)
+        navigation.setContentsMargins(0, 4, 1, 0)
+        self.tabs = SideTabs()
+        navigation.addWidget(self.tabs)
+        navigation.addStretch()
+        outer.addWidget(rail)
+        self.pages = QStackedWidget()
+        outer.addWidget(self.pages, 1)
+        self.energy_page = QWidget()
+        self.watchlist_page = WatchlistPage()
+        self.analysis_page = SectorAnalysisPage()
+        self.pages.addWidget(self.energy_page)
+        self.pages.addWidget(self.watchlist_page)
+        self.pages.addWidget(self.analysis_page)
+        self.analysis_page.manageRequested.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.tabs.currentChanged.connect(self.pages.setCurrentIndex)
+        self.tabs.currentChanged.connect(lambda i: self.setWindowTitle(f'{self.tabs.tabText(i)} · 本地行情'))
+        self.tabs.setCurrentIndex(0)
+
+        layout = QVBoxLayout(self.energy_page)
         layout.setContentsMargins(10, 7, 10, 6)
         layout.setSpacing(5)
         toolbar = QHBoxLayout()

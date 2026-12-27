@@ -2,10 +2,11 @@ from contextlib import contextmanager
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 
-from .core import archive_validate, completed, now, stamp, validate_minutes, parse_stamp
+from .core import MINUTES, archive_validate, completed, finite, now, stamp, valid_day, validate_minutes, parse_stamp
 
 TABLES = {
     'minutes': ('day', 'minute', 'symbol', 'kind', 'value', 'source', 'fetchedAt'),
@@ -15,6 +16,37 @@ TABLES = {
 }
 KEYS = {'minutes': ('day', 'minute', 'symbol', 'kind'), 'turnovers': ('day',), 'financing': ('day',), 'closes': ('day', 'symbol')}
 MINUTE_HISTORY_DAYS = 5
+UNGROUPED = '未分组'
+
+
+def normalize_stock_code(code):
+    """Accept six digits with an optional exchange prefix or suffix."""
+    value = code.strip().upper() if isinstance(code, str) else ''
+    match = re.fullmatch(r'(SH|SZ|BJ)?([0-9]{6})(\.(?:SH|SZ|BJ))?', value)
+    if not match or (match[1] and match[3]):
+        raise ValueError('请输入 6 位股票代码，例如 000001 或 600519.SH')
+    return match[2]
+
+
+def _watch_name(value, *, sector):
+    label = '板块名称' if sector else '股票名称'
+    if not isinstance(value, str):
+        raise ValueError(f'{label}格式不正确')
+    name = value.strip()
+    if sector and not name:
+        raise ValueError('请输入板块名称')
+    if sector and name == UNGROUPED:
+        raise ValueError('“未分组”为系统保留名称，请换个板块名称')
+    if len(name) > 20 or re.search(r'[\x00-\x1f\x7f]', name):
+        raise ValueError(f'{label}最多 20 个字，不能包含控制字符')
+    return name
+
+
+def _check_sector_id(sector_id, *, allow_ungrouped=False):
+    if allow_ungrouped and sector_id is None:
+        return
+    if type(sector_id) is not int or not 0 < sector_id < 2**63:
+        raise ValueError('请选择有效的自定义板块')
 
 
 class Store:
@@ -26,6 +58,7 @@ class Store:
         db = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5) if readonly else sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA busy_timeout=5000')
+        db.execute('PRAGMA foreign_keys=ON')
         try:
             yield db
             if not readonly:
@@ -51,9 +84,195 @@ class Store:
                 CREATE TABLE IF NOT EXISTS financing(day TEXT PRIMARY KEY, balanceYi REAL NOT NULL, source TEXT NOT NULL, fetchedAt TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS closes(day TEXT NOT NULL, symbol TEXT NOT NULL, close REAL NOT NULL, source TEXT NOT NULL, fetchedAt TEXT NOT NULL, PRIMARY KEY(day,symbol));
                 CREATE TABLE IF NOT EXISTS marks(category TEXT NOT NULL, day TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, checkedAt TEXT NOT NULL, PRIMARY KEY(category,day));
+                CREATE TABLE IF NOT EXISTS watch_sectors(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE);
+                CREATE TABLE IF NOT EXISTS watch_stocks(
+                    id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+                    sector_id INTEGER REFERENCES watch_sectors(id) ON DELETE SET NULL);
+                CREATE TABLE IF NOT EXISTS watch_stock_order(
+                    code TEXT PRIMARY KEY REFERENCES watch_stocks(code) ON DELETE CASCADE,
+                    position INTEGER NOT NULL);
+                CREATE TRIGGER IF NOT EXISTS watch_stock_reset_order
+                    AFTER UPDATE OF sector_id ON watch_stocks WHEN OLD.sector_id IS NOT NEW.sector_id
+                    BEGIN
+                        DELETE FROM watch_stock_order WHERE code=NEW.code;
+                    END;
+                CREATE TABLE IF NOT EXISTS stock_intraday(
+                    code TEXT PRIMARY KEY REFERENCES watch_stocks(code) ON DELETE CASCADE,
+                    name TEXT NOT NULL, day TEXT NOT NULL, previous REAL NOT NULL CHECK(previous > 0),
+                    points TEXT NOT NULL, source TEXT NOT NULL, fetchedAt TEXT NOT NULL);
                 PRAGMA user_version=1;
             ''')
             self._prune_minutes(db, now().date().isoformat())
+
+    def watchlist(self, *, include_color_index=False):
+        """Read custom display order without changing the original color order."""
+        with self.connect(True) as db:
+            db.execute('BEGIN')
+            groups = {row['id']: {**row, 'stocks': []}
+                      for row in db.execute('SELECT id, name FROM watch_sectors ORDER BY id')}
+            groups[None] = {'id': None, 'name': UNGROUPED, 'stocks': []}
+            rows = db.execute('''SELECT s.code, s.name, s.sector_id,
+                    ROW_NUMBER() OVER (PARTITION BY s.sector_id ORDER BY s.id) - 1 AS color_index
+                FROM watch_stocks s LEFT JOIN watch_stock_order o USING(code)
+                ORDER BY s.sector_id, o.position NULLS LAST, s.id''')
+            for row in rows:
+                stock = {'code': row['code'], 'name': row['name']}
+                if include_color_index:
+                    stock['color_index'] = row['color_index']
+                groups[row['sector_id']]['stocks'].append(stock)
+            return list(groups.values())
+
+    @staticmethod
+    def _ordered_codes(db, sector_id):
+        return [row[0] for row in db.execute('''SELECT s.code FROM watch_stocks s
+            LEFT JOIN watch_stock_order o USING(code) WHERE s.sector_id IS ?
+            ORDER BY o.position NULLS LAST, s.id''', (sector_id,))]
+
+    def reorder_stock(self, code, offset):
+        """Swap adjacent stocks only inside their own group, including ungrouped."""
+        code = normalize_stock_code(code)
+        if type(offset) is not int or offset not in (-1, 1):
+            raise ValueError('只支持上移或下移一位')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            stock = db.execute('SELECT sector_id FROM watch_stocks WHERE code=?', (code,)).fetchone()
+            if stock is None:
+                raise ValueError(f'{code} 不在自选股中')
+            codes = self._ordered_codes(db, stock['sector_id'])
+            index = codes.index(code)
+            target = index + offset
+            if not 0 <= target < len(codes):
+                return False
+            codes[index], codes[target] = codes[target], codes[index]
+            db.executemany('''INSERT INTO watch_stock_order(position, code) VALUES(?, ?)
+                ON CONFLICT(code) DO UPDATE SET position=excluded.position
+                WHERE position<>excluded.position''', enumerate(codes))
+            return True
+
+    @staticmethod
+    def _append_if_ordered(db, sector_id, codes):
+        # Untouched groups keep legacy order. A same-group rename keeps its slot.
+        last = db.execute('''SELECT MAX(position) FROM watch_stock_order JOIN watch_stocks USING(code)
+            WHERE sector_id IS ?''', (sector_id,)).fetchone()[0]
+        if last is not None:
+            db.executemany('INSERT OR IGNORE INTO watch_stock_order(position, code) VALUES(?, ?)',
+                           enumerate(codes, start=last + 1))
+
+    def add_sector(self, name):
+        name = _watch_name(name, sector=True)
+        with self.connect() as db:
+            try:
+                return db.execute('INSERT INTO watch_sectors(name) VALUES(?)', (name,)).lastrowid
+            except sqlite3.IntegrityError as exc:
+                raise ValueError('板块名称已存在，请换个名称') from exc
+
+    def rename_sector(self, sector_id, name):
+        _check_sector_id(sector_id)
+        name = _watch_name(name, sector=True)
+        with self.connect() as db:
+            try:
+                changed = db.execute('UPDATE watch_sectors SET name=? WHERE id=?', (name, sector_id))
+            except sqlite3.IntegrityError as exc:
+                raise ValueError('板块名称已存在，请换个名称') from exc
+            if not changed.rowcount:
+                raise ValueError('板块不存在')
+
+    def delete_sector(self, sector_id):
+        _check_sector_id(sector_id)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            moved = self._ordered_codes(db, sector_id)
+            if not db.execute('DELETE FROM watch_sectors WHERE id=?', (sector_id,)).rowcount:
+                raise ValueError('板块不存在')
+            self._append_if_ordered(db, None, moved)
+
+    def add_stock(self, code, sector_id=None, name=''):
+        code = normalize_stock_code(code)
+        _check_sector_id(sector_id, allow_ungrouped=True)
+        name = _watch_name(name, sector=False)
+        with self.connect() as db:
+            try:
+                added = db.execute('''INSERT INTO watch_stocks(code, name, sector_id)
+                    VALUES(?, ?, ?) ON CONFLICT(code) DO NOTHING''', (code, name, sector_id))
+            except sqlite3.IntegrityError as exc:
+                raise ValueError('板块不存在，请重新选择') from exc
+            if not added.rowcount:
+                raise ValueError(f'{code} 已在自选股中，可直接修改所属板块')
+            self._append_if_ordered(db, sector_id, [code])
+
+    def move_stock(self, code, sector_id):
+        self._edit_stock(code, sector_id, None)
+
+    def update_stock(self, code, sector_id, name):
+        self._edit_stock(code, sector_id, _watch_name(name, sector=False))
+
+    def _edit_stock(self, code, sector_id, name):
+        code = normalize_stock_code(code)
+        _check_sector_id(sector_id, allow_ungrouped=True)
+        with self.connect() as db:
+            try:
+                changed = db.execute('''UPDATE watch_stocks SET sector_id=?, name=COALESCE(?, name)
+                    WHERE code=?''', (sector_id, name, code))
+            except sqlite3.IntegrityError as exc:
+                raise ValueError('板块不存在，请重新选择') from exc
+            if not changed.rowcount:
+                raise ValueError(f'{code} 不在自选股中')
+            self._append_if_ordered(db, sector_id, [code])
+
+    def remove_stock(self, code):
+        code = normalize_stock_code(code)
+        with self.connect() as db:
+            if not db.execute('DELETE FROM watch_stocks WHERE code=?', (code,)).rowcount:
+                raise ValueError(f'{code} 不在自选股中')
+
+    def save_stock_intraday(self, series):
+        """Store one trading day per watched stock, independent of the market calendar."""
+        if not isinstance(series, dict):
+            raise ValueError('个股分时格式错误')
+        code = normalize_stock_code(series.get('code'))
+        name = _watch_name(series.get('name', ''), sector=False)
+        day, previous = series.get('day'), series.get('previous')
+        points, source = series.get('points'), series.get('source')
+        moment = now()
+        today = moment.date().isoformat()
+        if not valid_day(day) or day > today or datetime.fromisoformat(day).weekday() >= 5:
+            raise ValueError('个股分时交易日无效')
+        if not finite(previous, True) or not isinstance(source, str) or not source.strip():
+            raise ValueError('个股昨收价或数据来源无效')
+        limit = moment.strftime('%H:%M') if day == today else MINUTES[-1]
+        if not isinstance(points, dict) or not points or any(
+                t not in MINUTES or t > limit or not finite(price, True) for t, price in points.items()):
+            raise ValueError('个股分时时刻或价格无效')
+
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            old = db.execute('''SELECT cache.day, cache.previous, cache.points FROM watch_stocks AS stock
+                LEFT JOIN stock_intraday AS cache USING(code) WHERE stock.code=?''', (code,)).fetchone()
+            # A late response must not resurrect a removed stock or replace a newer session.
+            if old is None or (old['day'] and day < old['day']):
+                return False
+            if day == old['day']:
+                cached = json.loads(old['points'])
+                if previous == old['previous']:
+                    points = {**cached, **points}
+                elif not cached.keys() <= points.keys():
+                    # A corrected reference price requires a complete replacement series.
+                    return False
+            encoded = json.dumps(points, sort_keys=True, allow_nan=False, separators=(',', ':'))
+            db.execute('''INSERT OR REPLACE INTO stock_intraday
+                (code, name, day, previous, points, source, fetchedAt) VALUES(?,?,?,?,?,?,?)''',
+                       (code, name, day, previous, encoded, source.strip(), moment.isoformat(timespec='seconds')))
+            return True
+
+    def sector_intraday(self, sector_id):
+        """Resolve current membership at read time so moving a stock retains its cache."""
+        _check_sector_id(sector_id)
+        with self.connect(True) as db:
+            rows = db.execute('''SELECT cache.* FROM watch_stocks AS stock
+                JOIN stock_intraday AS cache USING(code) WHERE stock.sector_id=? ORDER BY stock.id''',
+                              (sector_id,))
+            return {r['code']: {**r, 'points': json.loads(r['points'])} for r in rows}
 
     def sessions(self, days):
         with self.connect() as db:

@@ -17,10 +17,11 @@ def arguments():
     parser.add_argument('--worker', choices=('live', 'history'))
     parser.add_argument('--date')
     parser.add_argument('--revise', action='store_true')
-    parser.add_argument('--offline', action='store_true', help='只读取本机数据，不启动网络任务')
+    parser.add_argument('--offline', action='store_true', help='使用本机行情和自选股，停用联网采集和查名')
     parser.add_argument('--self-test', type=Path, help='离屏启动界面并向指定目录写入诊断结果和截图')
     parser.add_argument('--native-ui', action='store_true', help='自检时使用隐藏的原生Windows窗口')
     parser.add_argument('--check-worker', action='store_true', help='自检时验证Qt子进程真实分时入库')
+    parser.add_argument('--check-sector', action='store_true', help='自检时联网读取首个非空板块的个股分时')
     return parser.parse_args()
 
 
@@ -57,7 +58,8 @@ def main():
     # The SVG is light enough for software rendering, including on remote desktops.
     os.environ.setdefault('QTWEBENGINE_CHROMIUM_FLAGS', '--disable-gpu')
     from windows_app.app import run_app
-    return run_app(store, offline=args.offline or bool(args.self_test), diagnostics=args.self_test, check_worker=args.check_worker)
+    return run_app(store, offline=args.offline or bool(args.self_test), diagnostics=args.self_test,
+                   check_worker=args.check_worker, check_sector=args.check_sector and not args.offline)
 
 
 if __name__ == '__main__':

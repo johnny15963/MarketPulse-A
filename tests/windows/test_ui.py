@@ -67,8 +67,9 @@ class WindowTests(unittest.TestCase):
         QTest.mouseClick(self.window.refresh_button, Qt.MouseButton.LeftButton)
         self.assertIsNone(days[-1])
         self.assertEqual(refreshes, [True])
-        self.assertEqual({button.text() for button in self.window.findChildren(QPushButton)}, {'返回最新', '刷新行情'})
-        self.assertFalse(self.window.findChildren(QMenu))
+        energy_page = self.window.energy_page
+        self.assertEqual({button.text() for button in energy_page.findChildren(QPushButton)}, {'返回最新', '刷新行情'})
+        self.assertFalse(energy_page.findChildren(QMenu))
 
     def test_only_daily_report_energy_panel_is_mounted(self):
         self.assertEqual((self.window.width(), self.window.height()), (610, 440))
